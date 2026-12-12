@@ -26,15 +26,6 @@ use crate::{
 /// See <https://github.com/emilk/egui/issues/7776>.
 const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long to wait for a requested `RedrawRequested` before running the app logic anyway.
-///
-/// On Wayland, `RedrawRequested` waits for the compositor's frame callback, and compositors
-/// may withhold those from a window that isn't shown (e.g. one covered by a fullscreen window),
-/// without telling us that it is occluded. Nothing we paint would be shown, and presenting could
-/// block, so until the compositor asks for a frame again we only run [`crate::App::logic`].
-/// See <https://github.com/emilk/egui/issues/5136>.
-const MISSED_REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
-
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
     #[cfg(target_os = "android")]
@@ -99,10 +90,18 @@ struct WinitAppWrapper<T: WinitApp> {
     /// See [`epi::NativeOptions::dispatch_timers_before_paint`].
     #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     dispatch_timers_before_paint: bool,
+
+    /// See [`epi::NativeOptions::missed_redraw_timeout`].
+    missed_redraw_timeout: Duration,
 }
 
 impl<T: WinitApp> WinitAppWrapper<T> {
-    fn new(winit_app: T, run_and_return: bool, dispatch_timers_before_paint: bool) -> Self {
+    fn new(
+        winit_app: T,
+        run_and_return: bool,
+        dispatch_timers_before_paint: bool,
+        missed_redraw_timeout: Duration,
+    ) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
@@ -110,6 +109,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             return_result: Ok(()),
             run_and_return,
             dispatch_timers_before_paint,
+            missed_redraw_timeout,
         }
     }
 
@@ -237,7 +237,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         window.request_redraw();
                         self.windows_redraw_deadlines
                             .entry(*window_id)
-                            .or_insert(now + MISSED_REDRAW_TIMEOUT);
+                            .or_insert(now + self.missed_redraw_timeout);
                     }
                 } else {
                     log::trace!("No window found for {window_id:?}");
@@ -499,12 +499,18 @@ fn run_and_return(
     event_loop: &mut EventLoop<UserEvent>,
     winit_app: impl WinitApp,
     dispatch_timers_before_paint: bool,
+    missed_redraw_timeout: Duration,
 ) -> Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 
     log::trace!("Entering the winit event loop (run_app_on_demand)…");
 
-    let mut app = WinitAppWrapper::new(winit_app, true, dispatch_timers_before_paint);
+    let mut app = WinitAppWrapper::new(
+        winit_app,
+        true,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    );
     event_loop.run_app_on_demand(&mut app)?;
     log::debug!("eframe window closed");
     app.return_result
@@ -514,11 +520,17 @@ fn run_and_exit(
     event_loop: EventLoop<UserEvent>,
     winit_app: impl WinitApp,
     dispatch_timers_before_paint: bool,
+    missed_redraw_timeout: Duration,
 ) -> Result {
     log::trace!("Entering the winit event loop (run_app)…");
 
     // When to repaint what window
-    let mut app = WinitAppWrapper::new(winit_app, false, dispatch_timers_before_paint);
+    let mut app = WinitAppWrapper::new(
+        winit_app,
+        false,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    );
     event_loop.run_app(&mut app)?;
 
     log::debug!("winit event loop unexpectedly returned");
@@ -537,20 +549,31 @@ pub fn run_glow(
     use super::glow_integration::GlowWinitApp;
 
     let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+    let missed_redraw_timeout = native_options.missed_redraw_timeout;
 
     #[cfg(not(target_os = "ios"))]
     if native_options.run_and_return {
         return with_event_loop(native_options, |event_loop, native_options| {
             let glow_eframe =
                 GlowWinitApp::new(event_loop, app_name, native_options, egui_ctx, app_creator);
-            run_and_return(event_loop, glow_eframe, dispatch_timers_before_paint)
+            run_and_return(
+                event_loop,
+                glow_eframe,
+                dispatch_timers_before_paint,
+                missed_redraw_timeout,
+            )
         })?;
     }
 
     let event_loop = create_event_loop(&mut native_options)?;
     let glow_eframe =
         GlowWinitApp::new(&event_loop, app_name, native_options, egui_ctx, app_creator);
-    run_and_exit(event_loop, glow_eframe, dispatch_timers_before_paint)
+    run_and_exit(
+        event_loop,
+        glow_eframe,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    )
 }
 
 #[cfg(feature = "glow")]
@@ -563,8 +586,14 @@ pub fn create_glow<'a>(
     use super::glow_integration::GlowWinitApp;
 
     let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+    let missed_redraw_timeout = native_options.missed_redraw_timeout;
     let glow_eframe = GlowWinitApp::new(event_loop, app_name, native_options, None, app_creator);
-    WinitAppWrapper::new(glow_eframe, true, dispatch_timers_before_paint)
+    WinitAppWrapper::new(
+        glow_eframe,
+        true,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -579,20 +608,31 @@ pub fn run_wgpu(
     use super::wgpu_integration::WgpuWinitApp;
 
     let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+    let missed_redraw_timeout = native_options.missed_redraw_timeout;
 
     #[cfg(not(target_os = "ios"))]
     if native_options.run_and_return {
         return with_event_loop(native_options, |event_loop, native_options| {
             let wgpu_eframe =
                 WgpuWinitApp::new(event_loop, app_name, native_options, egui_ctx, app_creator);
-            run_and_return(event_loop, wgpu_eframe, dispatch_timers_before_paint)
+            run_and_return(
+                event_loop,
+                wgpu_eframe,
+                dispatch_timers_before_paint,
+                missed_redraw_timeout,
+            )
         })?;
     }
 
     let event_loop = create_event_loop(&mut native_options)?;
     let wgpu_eframe =
         WgpuWinitApp::new(&event_loop, app_name, native_options, egui_ctx, app_creator);
-    run_and_exit(event_loop, wgpu_eframe, dispatch_timers_before_paint)
+    run_and_exit(
+        event_loop,
+        wgpu_eframe,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    )
 }
 
 #[cfg(feature = "wgpu_no_default_features")]
@@ -605,8 +645,14 @@ pub fn create_wgpu<'a>(
     use super::wgpu_integration::WgpuWinitApp;
 
     let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+    let missed_redraw_timeout = native_options.missed_redraw_timeout;
     let wgpu_eframe = WgpuWinitApp::new(event_loop, app_name, native_options, None, app_creator);
-    WinitAppWrapper::new(wgpu_eframe, true, dispatch_timers_before_paint)
+    WinitAppWrapper::new(
+        wgpu_eframe,
+        true,
+        dispatch_timers_before_paint,
+        missed_redraw_timeout,
+    )
 }
 
 // ----------------------------------------------------------------------------

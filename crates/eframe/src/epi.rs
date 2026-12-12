@@ -464,6 +464,27 @@ pub struct NativeOptions {
     /// Defaults to true.
     pub dispatch_timers_before_paint: bool,
 
+    /// How long to wait for a requested redraw before running [`App::logic`] without painting.
+    ///
+    /// When egui wants a repaint, eframe asks the windowing system for one and waits for the
+    /// resulting `RedrawRequested` event. Some Wayland compositors withhold the frame callbacks
+    /// that trigger it from a window they do not show (for example one that is minimised or
+    /// covered by a fullscreen window), without saying that the window is occluded.
+    /// Once this much time has passed without that event, eframe runs only
+    /// [`App::logic`] (no egui pass, nothing painted), so that the app keeps getting
+    /// its wake-ups and can react to background events.
+    /// See <https://github.com/emilk/egui/issues/5136>.
+    ///
+    /// A shorter timeout keeps an app's background logic more responsive while it is not
+    /// shown. A longer one means fewer wake-ups, and a window that is merely slow to
+    /// present is more likely to get a logic-only pass first.
+    ///
+    /// Only used on native platforms. It has no effect when the compositor delivers
+    /// frame callbacks as usual.
+    ///
+    /// Defaults to 250 ms.
+    pub missed_redraw_timeout: core::time::Duration,
+
     /// Android application for `winit`'s event loop.
     ///
     /// This value is required on Android to correctly create the event loop. See
@@ -544,6 +565,8 @@ impl Default for NativeOptions {
             clipboard_shortcuts: true,
 
             dispatch_timers_before_paint: true,
+
+            missed_redraw_timeout: core::time::Duration::from_millis(250),
 
             #[cfg(target_os = "android")]
             android_app: None,
