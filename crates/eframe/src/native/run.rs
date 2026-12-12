@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use winit::{
@@ -25,6 +26,73 @@ use crate::{
 /// processing viewport commands like `Visible(true)`.
 /// See <https://github.com/emilk/egui/issues/7776>.
 const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Default for how long a requested redraw may stay unanswered before the root
+/// window gets one logic-only pass (see [`RedrawNotes`]).
+const DEFAULT_REDRAW_FALLBACK: Duration = Duration::from_millis(50);
+
+/// Number of fallback passes run so far, for measurements only.
+static REDRAW_FALLBACK_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// How many fallback logic passes eframe has run (measurements only).
+#[doc(hidden)]
+pub fn redraw_fallback_passes() -> u64 {
+    REDRAW_FALLBACK_PASSES.load(Ordering::Relaxed)
+}
+
+/// `EFRAME_REDRAW_FALLBACK_MS`: read once; `0` turns the fallback off.
+fn redraw_fallback_from_env() -> Option<Duration> {
+    let ms = std::env::var("EFRAME_REDRAW_FALLBACK_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_REDRAW_FALLBACK, Duration::from_millis);
+    (!ms.is_zero()).then_some(ms)
+}
+
+/// For each window, when we asked winit for a redraw that has not come yet.
+///
+/// On Wayland a minimised or covered window gets no frame callbacks, so
+/// `RedrawRequested` may never arrive and the app's logic would stall.
+struct RedrawNotes<K> {
+    asked_at: HashMap<K, Instant>,
+}
+
+impl<K: Copy + Eq + core::hash::Hash> RedrawNotes<K> {
+    fn new() -> Self {
+        Self {
+            asked_at: HashMap::default(),
+        }
+    }
+
+    /// Remember that a redraw was asked for now; an older note stays.
+    fn note(&mut self, window: K, now: Instant) {
+        self.asked_at.entry(window).or_insert(now);
+    }
+
+    /// The redraw came.
+    fn clear(&mut self, window: K) {
+        self.asked_at.remove(&window);
+    }
+
+    /// Remove and return the windows whose redraw has waited at least `fallback`.
+    fn due(&mut self, now: Instant, fallback: Duration) -> Vec<K> {
+        let due: Vec<K> = self
+            .asked_at
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(**at) >= fallback)
+            .map(|(window, _)| *window)
+            .collect();
+        for window in &due {
+            self.asked_at.remove(window);
+        }
+        due
+    }
+
+    /// When the oldest waiting note becomes due.
+    fn deadline(&self, fallback: Duration) -> Option<Instant> {
+        self.asked_at.values().min().map(|at| *at + fallback)
+    }
+}
 
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
@@ -79,6 +147,8 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    redraw_notes: RedrawNotes<WindowId>,
+    redraw_fallback: Option<Duration>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -88,6 +158,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            redraw_notes: RedrawNotes::new(),
+            redraw_fallback: redraw_fallback_from_env(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -114,7 +186,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 .insert(window_id, Instant::now());
 
             // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
-            event_result = self.winit_app.run_ui_and_paint(event_loop, window_id);
+            event_result = self
+                .winit_app
+                .run_ui_and_paint(event_loop, window_id, false);
         }
 
         let combined_result = event_result.map(|event_result| match event_result {
@@ -214,6 +288,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         // busy-loops a whole CPU core.
                         // See https://github.com/emilk/egui/issues/8326.
                         window.request_redraw();
+                        if self.redraw_fallback.is_some() {
+                            self.redraw_notes.note(*window_id, now);
+                        }
                     }
                 } else {
                     log::trace!("No window found for {window_id:?}");
@@ -225,8 +302,27 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // RedrawRequested events on Windows. This ensures that viewport
         // commands like Visible(true) are still processed.
         for window_id in &invisible_window_ids {
-            let event_result = self.winit_app.run_ui_and_paint(event_loop, *window_id);
+            let event_result = self
+                .winit_app
+                .run_ui_and_paint(event_loop, *window_id, false);
             self.handle_event_result(event_loop, event_result);
+        }
+
+        // A redraw that did not come in time: one logic-only pass for the root
+        // window, which draws nothing. Without another repaint request there
+        // is no note, so no timer and no further pass.
+        if let Some(fallback) = self.redraw_fallback {
+            let root = self
+                .winit_app
+                .window_id_from_viewport_id(egui::ViewportId::ROOT);
+            for window_id in self.redraw_notes.due(Instant::now(), fallback) {
+                if Some(window_id) == root {
+                    REDRAW_FALLBACK_PASSES.fetch_add(1, Ordering::Relaxed);
+                    log::trace!("fallback logic pass for {window_id:?}");
+                    let event_result = self.winit_app.run_ui_and_paint(event_loop, window_id, true);
+                    self.handle_event_result(event_loop, event_result);
+                }
+            }
         }
 
         // Throttle any already-scheduled repaints for invisible windows
@@ -248,6 +344,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // repaint had been consumed, leaving the loop spinning.
         // See https://github.com/emilk/egui/issues/8326.
         let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
+        let next_repaint_time = match (next_repaint_time, self.redraw_fallback) {
+            (next, Some(fallback)) => [next, self.redraw_notes.deadline(fallback)]
+                .into_iter()
+                .flatten()
+                .min(),
+            (next, None) => next,
+        };
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
             None => ControlFlow::Wait,
@@ -372,7 +475,9 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
-                    self.winit_app.run_ui_and_paint(event_loop, window_id)
+                    self.redraw_notes.clear(window_id);
+                    self.winit_app
+                        .run_ui_and_paint(event_loop, window_id, false)
                 }
                 _ => self.winit_app.window_event(event_loop, window_id, event),
             };
@@ -585,4 +690,57 @@ pub enum EframePumpStatus {
 
     /// The exit code for the application
     Exit(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn note_then_clear() {
+        let t0 = Instant::now();
+        let mut notes = RedrawNotes::new();
+        notes.note(1_u32, t0);
+        assert_eq!(notes.deadline(F), Some(t0 + F));
+        notes.clear(1);
+        assert_eq!(notes.deadline(F), None);
+        assert!(notes.due(t0 + F * 2, F).is_empty());
+    }
+
+    #[test]
+    fn note_twice_keeps_the_older() {
+        let t0 = Instant::now();
+        let mut notes = RedrawNotes::new();
+        notes.note(1_u32, t0);
+        notes.note(1, t0 + Duration::from_millis(60));
+        assert_eq!(notes.deadline(F), Some(t0 + F));
+    }
+
+    #[test]
+    fn due_at_exactly_the_fallback() {
+        let t0 = Instant::now();
+        let mut notes = RedrawNotes::new();
+        notes.note(1_u32, t0);
+        assert!(notes.due(t0 + F - Duration::from_millis(1), F).is_empty());
+        assert_eq!(notes.due(t0 + F, F), vec![1]);
+    }
+
+    #[test]
+    fn due_clears() {
+        let t0 = Instant::now();
+        let mut notes = RedrawNotes::new();
+        notes.note(1_u32, t0);
+        notes.note(2, t0 + Duration::from_millis(50));
+        assert_eq!(notes.due(t0 + F, F), vec![1]);
+        assert!(notes.due(t0 + F, F).is_empty());
+        assert_eq!(notes.deadline(F), Some(t0 + Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn deadline_with_no_notes_is_none() {
+        let notes = RedrawNotes::<u32>::new();
+        assert_eq!(notes.deadline(F), None);
+    }
 }

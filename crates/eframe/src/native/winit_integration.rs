@@ -101,6 +101,7 @@ pub trait WinitApp {
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
+        logic_only: bool,
     ) -> crate::Result<EventResult>;
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
